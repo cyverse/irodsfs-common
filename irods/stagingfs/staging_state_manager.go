@@ -1718,6 +1718,27 @@ func (sm *StagingStateManager) enqueueOperation(path string, meta *StagingMetada
 
 	rmdirParents := make([]string, 0)
 	for id, op := range sm.dag.nodes {
+		// A pending rename moves what is at its source away. Work queued for
+		// the source path, or below it for a directory, is about a new object
+		// that took its place, and must reach the backend after the rename.
+		// Run first, it would change the object the rename is about to move:
+		// an upload would overwrite it, and the rename then move the new
+		// data to the destination. Renames are urgent and usually run first,
+		// but nothing else makes them: not a sync that goes on after a rename
+		// failed, nor syncs that run side by side.
+		if op.Metadata.OldPath != "" {
+			switch op.Metadata.Action {
+			case ActionRename:
+				if path == op.Metadata.OldPath {
+					dependencies = append(dependencies, id)
+				}
+			case ActionRenameDir:
+				if pathInSubtree(path, op.Metadata.OldPath) {
+					dependencies = append(dependencies, id)
+				}
+			}
+		}
+
 		if op.Metadata.Action != ActionRenameDir && op.Metadata.Action != ActionRmdir {
 			continue
 		}
