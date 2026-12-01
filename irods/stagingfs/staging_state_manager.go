@@ -1,7 +1,6 @@
 package stagingfs
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	stdpath "path"
@@ -1252,12 +1251,8 @@ func (sm *StagingStateManager) completeOperationUnlocked(operationID string, pat
 				return err
 			}
 		}
-		for id := range sm.dag.nodes {
-			if err := sm.persistOperationTxn(txn, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		// the removal changes only the dependency lists of its dependents
+		return sm.persistOperationsTxn(txn, dependents)
 	})
 	if err != nil {
 		sm.dag.reinsert(op, dependents)
@@ -1503,22 +1498,9 @@ func (sm *StagingStateManager) Clear() error {
 	sm.dag = newOperationDAG()
 
 	if sm.db != nil {
-		return sm.db.Update(func(txn *badger.Txn) error {
-			opts := badger.DefaultIteratorOptions
-			it := txn.NewIterator(opts)
-			defer it.Close()
-
-			for it.Rewind(); it.Valid(); it.Next() {
-				key := it.Item().KeyCopy(nil)
-				if !bytes.HasPrefix(key, []byte("staging:")) && !bytes.HasPrefix(key, []byte("operation:")) {
-					continue
-				}
-				if err := txn.Delete(key); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
+		// deleting the keys one by one in a transaction fails for a large
+		// backlog, more than one transaction holds
+		return sm.db.DropPrefix([]byte("staging:"), []byte("operation:"))
 	}
 
 	return nil
@@ -1594,14 +1576,17 @@ func (sm *StagingStateManager) RestoreWithRepair() (int, error) {
 	}
 
 	if repaired > 0 {
-		if err := sm.db.Update(func(txn *badger.Txn) error {
-			for id := range sm.dag.nodes {
-				if err := sm.persistOperationTxn(txn, id); err != nil {
-					return err
-				}
+		// Every operation is written again, more than one transaction holds for
+		// a large backlog. Repairing is idempotent, so a write cut short is
+		// repaired again on the next restore.
+		batch := sm.db.NewWriteBatch()
+		defer batch.Cancel()
+		for id := range sm.dag.nodes {
+			if err := sm.persistOperationBatch(batch, id); err != nil {
+				return repaired, errors.Wrap(err, "failed to persist repaired DAG")
 			}
-			return nil
-		}); err != nil {
+		}
+		if err := batch.Flush(); err != nil {
 			return repaired, errors.Wrap(err, "failed to persist repaired DAG")
 		}
 	}
@@ -1670,23 +1655,26 @@ func (sm *StagingStateManager) Restore() error {
 	if err != nil || !migrated {
 		return err
 	}
-	return sm.db.Update(func(txn *badger.Txn) error {
-		for path, meta := range sm.metadata {
-			data, err := json.Marshal(meta)
-			if err != nil {
-				return err
-			}
-			if err := txn.Set([]byte(fmt.Sprintf("staging:%s", path)), data); err != nil {
-				return err
-			}
+	// Every record is written again, more than one transaction holds for a
+	// large backlog. The migration is idempotent, so a write cut short is
+	// migrated again on the next restore.
+	batch := sm.db.NewWriteBatch()
+	defer batch.Cancel()
+	for path, meta := range sm.metadata {
+		data, err := json.Marshal(meta)
+		if err != nil {
+			return errors.Wrap(err, "failed to marshal staging metadata")
 		}
-		for id := range sm.dag.nodes {
-			if err := sm.persistOperationTxn(txn, id); err != nil {
-				return err
-			}
+		if err := batch.Set([]byte(fmt.Sprintf("staging:%s", path)), data); err != nil {
+			return errors.Wrap(err, "failed to persist migrated staging metadata")
 		}
-		return nil
-	})
+	}
+	for id := range sm.dag.nodes {
+		if err := sm.persistOperationBatch(batch, id); err != nil {
+			return errors.Wrap(err, "failed to persist migrated staging operation")
+		}
+	}
+	return batch.Flush()
 }
 
 // persistMetadata saves metadata to memory and Badger
@@ -1809,11 +1797,13 @@ func (sm *StagingStateManager) rebaseSubtreeUnlocked(oldRoot string, newRoot str
 	for path, meta := range moved {
 		sm.metadata[path] = meta
 	}
+	rebasedIDs := make([]string, 0)
 	for id, op := range sm.dag.nodes {
 		if id == excludeOperationID {
 			continue
 		}
 		if pathInSubtree(op.Metadata.Path, oldRoot) {
+			rebasedIDs = append(rebasedIDs, id)
 			sm.dag.rebasePath(id, oldRoot, newRoot)
 			if dependencyID != "" && id != dependencyID {
 				sm.dag.addDependency(id, dependencyID)
@@ -1839,12 +1829,8 @@ func (sm *StagingStateManager) rebaseSubtreeUnlocked(oldRoot string, newRoot str
 				return err
 			}
 		}
-		for id := range sm.dag.nodes {
-			if err := sm.persistOperationTxn(txn, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		// the rebase changes only the operations it moved
+		return sm.persistOperationsTxn(txn, rebasedIDs)
 	})
 }
 
@@ -1856,6 +1842,12 @@ func (sm *StagingStateManager) cancelOperationSubtreeUnlocked(root string, inclu
 		if pathInSubtree(op.Metadata.Path, root) && (includeRoot || op.Metadata.Path != root) {
 			removedIDs = append(removedIDs, id)
 		}
+	}
+	// the removals change only the dependency lists of their dependents; the
+	// ones removed along with them are skipped when persisting
+	dependents := make([]string, 0)
+	for _, id := range removedIDs {
+		dependents = append(dependents, sm.dag.dependentsOf(id)...)
 	}
 	for _, id := range removedIDs {
 		sm.dag.remove(id)
@@ -1881,12 +1873,7 @@ func (sm *StagingStateManager) cancelOperationSubtreeUnlocked(root string, inclu
 				return err
 			}
 		}
-		for id := range sm.dag.nodes {
-			if err := sm.persistOperationTxn(txn, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		return sm.persistOperationsTxn(txn, uniqueOperationIDs(dependents))
 	})
 }
 
@@ -1904,6 +1891,33 @@ func (sm *StagingStateManager) persistOperationStateUnlocked(operationID string)
 	}); err != nil {
 		sm.logger.WithError(err).Warnf("failed to persist staging operation %s", operationID)
 	}
+}
+
+// persistOperationsTxn writes the given operations in txn, skipping the ones no
+// longer in the DAG. Callers name the operations a change touched rather than
+// writing the whole DAG, which for a large backlog is more than one
+// transaction holds and makes every change cost the size of the backlog.
+func (sm *StagingStateManager) persistOperationsTxn(txn *badger.Txn, operationIDs []string) error {
+	for _, id := range operationIDs {
+		if err := sm.persistOperationTxn(txn, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// persistOperationBatch writes one operation into a write batch, for the
+// restores that write the whole DAG.
+func (sm *StagingStateManager) persistOperationBatch(batch *badger.WriteBatch, operationID string) error {
+	op := sm.dag.get(operationID)
+	if op == nil {
+		return nil
+	}
+	data, err := json.Marshal(op)
+	if err != nil {
+		return errors.Wrap(err, "failed to marshal staging operation")
+	}
+	return batch.Set([]byte(fmt.Sprintf("operation:%s", operationID)), data)
 }
 
 func (sm *StagingStateManager) persistOperationTxn(txn *badger.Txn, operationID string) error {
@@ -1924,7 +1938,10 @@ func (sm *StagingStateManager) deleteMetadata(path string) error {
 
 	meta := sm.metadata[path]
 	delete(sm.metadata, path)
+	// the removal changes only the dependency lists of its dependents
+	var dependents []string
 	if meta != nil {
+		dependents = sm.dag.dependentsOf(meta.OperationID)
 		sm.dag.remove(meta.OperationID)
 	}
 
@@ -1941,12 +1958,7 @@ func (sm *StagingStateManager) deleteMetadata(path string) error {
 				return err
 			}
 		}
-		for id := range sm.dag.nodes {
-			if err := sm.persistOperationTxn(txn, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		return sm.persistOperationsTxn(txn, dependents)
 	})
 }
 
