@@ -14,6 +14,7 @@ import (
 	irodsclient_fs "github.com/cyverse/go-irodsclient/fs"
 	irodsclient_common "github.com/cyverse/go-irodsclient/irods/common"
 	irodsclient_types "github.com/cyverse/go-irodsclient/irods/types"
+	irodsclient_util "github.com/cyverse/go-irodsclient/irods/util"
 	"github.com/dgraph-io/badger/v3"
 	log "github.com/sirupsen/logrus"
 )
@@ -99,6 +100,10 @@ type StagingFSConfig struct {
 	OnSyncError      SyncErrorHandler // Called when background sync fails for an item (optional)
 	Logger           *log.Entry       // Logger for staging and sync activity (default: the standard logger)
 	GlobalQuota      GlobalQuota      // Shared quota across all StagingFS instances (optional, nil = no global limit)
+	// MaxSyncConnections bounds the iRODS connections that syncs use at once;
+	// operations are synced side by side within it (default:
+	// DefaultMaxSyncConnections).
+	MaxSyncConnections int
 }
 
 const DefaultMaxDataSize = 10 * 1024 * 1024 * 1024     // 10GB
@@ -207,6 +212,7 @@ func NewStagingFS(config *StagingFSConfig) (*StagingFS, error) {
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
+	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
 
@@ -291,6 +297,7 @@ func NewStagingFSWithPersistence(config *StagingFSConfig) (*StagingFS, error) {
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
+	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
 
@@ -379,6 +386,7 @@ func NewStagingFSWithRepair(config *StagingFSConfig) (*StagingFS, int, error) {
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
+	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
 
@@ -1220,7 +1228,7 @@ func obsoleteUploadReason(localPath string) string {
 // never sent, which keeps the whole staging area from ever being flushed.
 // Creating the collection keeps the data.
 func (sf *StagingFS) uploadFile(localPath string, meta *StagingMetadata) error {
-	err := sf.client.UploadFileParallel(localPath, meta.Path, 4, nil)
+	err := sf.client.UploadFileParallel(localPath, meta.Path, uploadTaskNum, nil)
 	if err == nil || !isCollectionMissingError(err) {
 		return err
 	}
@@ -1238,10 +1246,57 @@ func (sf *StagingFS) uploadFile(localPath string, meta *StagingMetadata) error {
 	if invalidator, ok := sf.client.(stagingCacheInvalidator); ok {
 		invalidator.InvalidateCacheForPath(collectionPath)
 	}
-	if mkdirErr := sf.client.MakeDir(collectionPath, true); mkdirErr != nil {
+	if mkdirErr := sf.makeCollection(collectionPath); mkdirErr != nil {
 		return errors.Join(err, errors.Wrapf(mkdirErr, "failed to create the missing collection %q", collectionPath))
 	}
-	return sf.client.UploadFileParallel(localPath, meta.Path, 4, nil)
+	return sf.client.UploadFileParallel(localPath, meta.Path, uploadTaskNum, nil)
+}
+
+// makeCollection creates a collection and the parents it lacks. Syncs run side
+// by side, so another one may create the collection, or a parent, between the
+// check for it and its creation, and iRODS then refuses to create it again. It
+// exists then, which is what was asked for: the cache that missed it is
+// dropped, and the creation tried once more finds it.
+func (sf *StagingFS) makeCollection(collectionPath string) error {
+	err := sf.client.MakeDir(collectionPath, true)
+	if err == nil || irodsclient_types.GetIRODSErrorCode(err) != irodsclient_common.CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME {
+		return err
+	}
+	if invalidator, ok := sf.client.(stagingCacheInvalidator); ok {
+		invalidator.InvalidateCacheForPath(collectionPath)
+	}
+	return sf.client.MakeDir(collectionPath, true)
+}
+
+// uploadTaskNum is how many parallel tasks an upload asks for. A file shorter
+// than go-irodsclient's minimum task length runs in fewer.
+const uploadTaskNum = 4
+
+// syncConnectionsFor tells how many iRODS connections the handler of meta
+// opens: an upload opens one for every task it runs in, anything else one.
+func (sf *StagingFS) syncConnectionsFor(meta *StagingMetadata) int {
+	if meta.Action != ActionUpload && meta.Action != ActionBulkUpload {
+		return 1
+	}
+	info, err := os.Stat(sf.getLocalDataPath(meta.Path))
+	if err != nil || !info.Mode().IsRegular() {
+		return 1
+	}
+	tasks := irodsclient_util.GetMaxNumTasksForParallelTransfer(info.Size())
+	if tasks > uploadTaskNum {
+		tasks = uploadTaskNum
+	}
+	return tasks
+}
+
+// configureSyncConnections lets syncs run side by side within the configured
+// connection budget.
+func (sf *StagingFS) configureSyncConnections() {
+	maxConnections := sf.config.MaxSyncConnections
+	if maxConnections <= 0 {
+		maxConnections = DefaultMaxSyncConnections
+	}
+	sf.sm.SetSyncConnectionLimit(maxConnections, sf.syncConnectionsFor)
 }
 
 // isCollectionMissingError reports whether err says that the collection a data
@@ -1296,7 +1351,7 @@ func (sf *StagingFS) registerDefaultHandler() {
 
 		case ActionMkdir:
 			// Create directory in iRODS
-			if err := sf.client.MakeDir(meta.Path, true); err != nil {
+			if err := sf.makeCollection(meta.Path); err != nil {
 				return errors.Wrapf(err, "failed to create directory in iRODS %q", meta.Path)
 			}
 
@@ -1451,60 +1506,69 @@ func (sf *StagingFS) startBackgroundWorker() {
 func (sf *StagingFS) syncOldItems(gracePeriod time.Duration) {
 	attempted := make(map[string]bool)
 	for {
-		processed := false
+		// The operations of one snapshot run side by side, within the
+		// connection limit, and all of them finish before the next snapshot
+		// is taken.
+		candidates := make([]*StagingMetadata, 0)
 		for _, meta := range sf.sm.getSyncCandidates(gracePeriod, false) {
 			if attempted[meta.OperationID] {
 				continue
 			}
 			attempted[meta.OperationID] = true
-			processed = true
 
 			// Skip files that currently have open write handles to avoid syncing mid-write
 			if sf.hasOpenRef(meta.Path) {
 				continue
 			}
-
-			executed, _, err := sf.sm.syncCandidate(meta, gracePeriod, false)
-			if err != nil {
-				sf.logger.WithError(err).Warnf("background sync failed for %s (%s), attempt %d", meta.Path, meta.Action, meta.SyncFailCount)
-
-				sf.notifySyncError(meta, err)
-
-				if meta.SyncFailCount >= MaxSyncFailCount {
-					sf.failedMutex.Lock()
-					sf.failedItems[meta.Path] = meta
-					sf.failedMutex.Unlock()
-
-					sf.sm.markOperationBlockedPublic(meta.OperationID)
-				}
-				continue
-			}
-			if !executed {
-				// The operation was left for a later pass: another worker took
-				// it, a local writer holds its data, or the candidate no longer
-				// describes the queued operation. Nothing reached iRODS, so the
-				// staged data stays where it is and the path is not recorded as
-				// synced.
-				continue
-			}
-
-			// BulkUpload: delete local file immediately after sync (no caching).
-			// Guard: a concurrent StageForBulkUpload may have already written a new file to
-			// this staging path while syncOne was running. Only delete if no new metadata
-			// entry was registered in the meantime.
-			if meta.Action == ActionBulkUpload {
-				if sf.sm.Get(meta.Path) == nil {
-					localPath := sf.getLocalDataPath(meta.Path)
-					sf.removePathSize(meta.Path)
-					os.Remove(localPath)
-				}
-			} else {
-				sf.transitionToCached(meta)
-			}
+			candidates = append(candidates, meta)
 		}
-		if !processed {
+		if len(candidates) == 0 {
 			return
 		}
+		sf.sm.runSyncs(candidates, func(meta *StagingMetadata) {
+			sf.syncOldItem(meta, gracePeriod)
+		})
+	}
+}
+
+// syncOldItem syncs one operation for syncOldItems, and records its outcome.
+func (sf *StagingFS) syncOldItem(meta *StagingMetadata, gracePeriod time.Duration) {
+	executed, _, err := sf.sm.syncCandidate(meta, gracePeriod, false)
+	if err != nil {
+		sf.logger.WithError(err).Warnf("background sync failed for %s (%s), attempt %d", meta.Path, meta.Action, meta.SyncFailCount)
+
+		sf.notifySyncError(meta, err)
+
+		if meta.SyncFailCount >= MaxSyncFailCount {
+			sf.failedMutex.Lock()
+			sf.failedItems[meta.Path] = meta
+			sf.failedMutex.Unlock()
+
+			sf.sm.markOperationBlockedPublic(meta.OperationID)
+		}
+		return
+	}
+	if !executed {
+		// The operation was left for a later pass: another worker took
+		// it, a local writer holds its data, or the candidate no longer
+		// describes the queued operation. Nothing reached iRODS, so the
+		// staged data stays where it is and the path is not recorded as
+		// synced.
+		return
+	}
+
+	// BulkUpload: delete local file immediately after sync (no caching).
+	// Guard: a concurrent StageForBulkUpload may have already written a new file to
+	// this staging path while syncOne was running. Only delete if no new metadata
+	// entry was registered in the meantime.
+	if meta.Action == ActionBulkUpload {
+		if sf.sm.Get(meta.Path) == nil {
+			localPath := sf.getLocalDataPath(meta.Path)
+			sf.removePathSize(meta.Path)
+			os.Remove(localPath)
+		}
+	} else {
+		sf.transitionToCached(meta)
 	}
 }
 

@@ -122,6 +122,12 @@ type StagingStateManager struct {
 	// RegisterActionHandler; assigning to it directly races with a sync that is
 	// selecting the handler to call.
 	ActionHandler ActionHandler
+	// syncLimiter bounds the iRODS connections the syncs use at once, and
+	// syncConnections tells how many an operation's handler opens. Both are
+	// set by SetSyncConnectionLimit and read under mu; without a limiter,
+	// operations are synced one at a time.
+	syncLimiter     *syncConnectionLimiter
+	syncConnections func(*StagingMetadata) int
 }
 
 // NewStagingStateManager creates a new manager (memory only)
@@ -1115,11 +1121,18 @@ func (sm *StagingStateManager) syncCandidate(meta *StagingMetadata, gracePeriod 
 	// Read the handler while the lock is held: a concurrent
 	// RegisterActionHandler writes it under the same lock.
 	handler := sm.ActionHandler
+	limiter := sm.syncLimiter
+	connections := sm.syncConnections
 	pendingOperations := len(sm.dag.nodes)
 	urgent := op.Urgent
 	sm.mu.Unlock()
 
 	if handler != nil {
+		// The connections are taken once the operation holds its path locks,
+		// and given back as soon as the handler returns. A sync waiting for
+		// them holds no connection, and the syncs holding them wait on
+		// nothing but iRODS, so the wait always ends.
+		releaseConnections := sm.acquireSyncConnections(limiter, connections, meta)
 		syncLogger := sm.logger.WithFields(log.Fields{
 			"action":            meta.Action.String(),
 			"path":              meta.Path,
@@ -1131,6 +1144,7 @@ func (sm *StagingStateManager) syncCandidate(meta *StagingMetadata, gracePeriod 
 		syncLogger.Debug("staging sync started")
 		syncStart := time.Now()
 		err := handler(meta)
+		releaseConnections()
 		syncLogger = syncLogger.WithField("elapsed", time.Since(syncStart).String())
 		if err != nil {
 			syncLogger.WithError(err).Debug("staging sync failed")
@@ -1351,17 +1365,40 @@ func (sm *StagingStateManager) SyncAll() error {
 		// under the lock, so one that no longer describes runnable work by the
 		// time the pass reaches it is skipped instead of acted on, and work
 		// queued during the pass is picked up by the next one.
-		progressed := false
+		//
+		// The operations of a snapshot wait on nothing that is queued, so they
+		// may run side by side: runSyncs runs as many at once as the
+		// connection limit allows.
+		candidates := make([]*StagingMetadata, 0)
 		for _, meta := range sm.getSyncCandidates(0, true) {
-			if _, skip := failed[meta.OperationID]; skip {
-				continue
+			if _, skip := failed[meta.OperationID]; !skip {
+				candidates = append(candidates, meta)
 			}
+		}
+
+		var passMu sync.Mutex
+		var passErr error
+		progressed := false
+		sm.runSyncs(candidates, func(meta *StagingMetadata) {
+			passMu.Lock()
+			stopped := passErr != nil
+			passMu.Unlock()
+			if stopped {
+				return
+			}
+
 			executed, stale, err := sm.syncCandidate(meta, 0, true)
+
+			passMu.Lock()
+			defer passMu.Unlock()
 			if err != nil {
 				// A failure to record an operation that ran is not the
 				// operation's own, and is not retried around.
 				if !errors.Is(err, errOperationHandlerFailed) {
-					return err
+					if passErr == nil {
+						passErr = err
+					}
+					return
 				}
 				failed[meta.OperationID] = struct{}{}
 				failures = append(failures, OperationSyncFailure{
@@ -1372,11 +1409,14 @@ func (sm *StagingStateManager) SyncAll() error {
 					Err:         err,
 				})
 				progressed = true
-				continue
+				return
 			}
 			if executed || stale {
 				progressed = true
 			}
+		})
+		if passErr != nil {
+			return passErr
 		}
 		if progressed {
 			continue

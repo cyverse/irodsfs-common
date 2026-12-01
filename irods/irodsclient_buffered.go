@@ -41,6 +41,7 @@ type IRODSFSClientBufferedConfig struct {
 	GracePeriod        time.Duration              // Grace period before sync (default: 10s)
 	UsePersistence     bool                       // Use BadgerDB for crash recovery
 	OnSyncError        stagingfs.SyncErrorHandler // Optional error callback
+	MaxSyncConnections int                        // Max iRODS connections that syncs of staged data use at once (0 = use default 10)
 
 	// GlobalQuota enforces a shared staging disk limit across all buffered
 	// clients. When set, every StagingFS instance checks this quota in addition
@@ -135,6 +136,8 @@ func NewIRODSFSClientBuffered(fs *irodsclient_fs.FileSystem, cache *cache.Memory
 			OnSyncError:      config.OnSyncError,
 			Logger:           logger,
 			GlobalQuota:      config.GlobalQuota,
+
+			MaxSyncConnections: config.MaxSyncConnections,
 		}
 
 		if config.ForceRepair && config.UsePersistence {
