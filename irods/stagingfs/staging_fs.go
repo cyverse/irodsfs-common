@@ -3,6 +3,7 @@ package stagingfs
 import (
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -66,6 +67,13 @@ type StagingClient interface {
 // be verified safely.
 type stagingStatClient interface {
 	Stat(path string) (*irodsclient_fs.Entry, error)
+}
+
+// stagingCacheInvalidator is optional, like stagingStatClient. A client with a
+// metadata cache implements it so that a collection iRODS reported missing is
+// not taken from the cache as existing.
+type stagingCacheInvalidator interface {
+	InvalidateCacheForPath(path string)
 }
 
 // SyncErrorHandler is called when a background sync fails for an item.
@@ -1203,6 +1211,45 @@ func obsoleteUploadReason(localPath string) string {
 	return ""
 }
 
+// uploadFile uploads the staged data of meta to iRODS. When the collection the
+// file goes in does not exist there, it is created and the upload tried again.
+//
+// An upload has no dependency on the MKDIR of its directory, and the collection
+// can also be removed or renamed in iRODS while the upload is queued. Without
+// the collection, the upload fails the same way on every retry and its data is
+// never sent, which keeps the whole staging area from ever being flushed.
+// Creating the collection keeps the data.
+func (sf *StagingFS) uploadFile(localPath string, meta *StagingMetadata) error {
+	err := sf.client.UploadFileParallel(localPath, meta.Path, 4, nil)
+	if err == nil || !isCollectionMissingError(err) {
+		return err
+	}
+
+	collectionPath := path.Dir(meta.Path)
+	sf.logger.WithFields(log.Fields{
+		"action":      meta.Action.String(),
+		"path":        meta.Path,
+		"operationID": meta.OperationID,
+		"collection":  collectionPath,
+	}).Warn("the collection of a staged upload does not exist in iRODS, creating it")
+
+	// The cache may still list the collection that iRODS just reported
+	// missing, and MakeDir does nothing for a collection it finds there.
+	if invalidator, ok := sf.client.(stagingCacheInvalidator); ok {
+		invalidator.InvalidateCacheForPath(collectionPath)
+	}
+	if mkdirErr := sf.client.MakeDir(collectionPath, true); mkdirErr != nil {
+		return errors.Join(err, errors.Wrapf(mkdirErr, "failed to create the missing collection %q", collectionPath))
+	}
+	return sf.client.UploadFileParallel(localPath, meta.Path, 4, nil)
+}
+
+// isCollectionMissingError reports whether err says that the collection a data
+// object was to be created in does not exist.
+func isCollectionMissingError(err error) bool {
+	return irodsclient_types.GetIRODSErrorCode(err) == irodsclient_common.CAT_UNKNOWN_COLLECTION
+}
+
 // registerDefaultHandler registers the default iRODS operation handler
 func (sf *StagingFS) registerDefaultHandler() {
 	handler := func(meta *StagingMetadata) error {
@@ -1225,7 +1272,7 @@ func (sf *StagingFS) registerDefaultHandler() {
 				return nil
 			}
 
-			if err := sf.client.UploadFileParallel(localPath, meta.Path, 4, nil); err != nil {
+			if err := sf.uploadFile(localPath, meta); err != nil {
 				return errors.Wrapf(err, "failed to upload file in iRODS %q", meta.Path)
 			}
 

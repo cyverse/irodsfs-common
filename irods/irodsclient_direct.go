@@ -183,6 +183,12 @@ func (c *IRODSFSClientDirect) RemoveDir(path string, recurse bool, force bool) e
 	return nil
 }
 
+// InvalidateCacheForPath drops what the metadata cache holds for path and below
+// it, so that the next lookup asks iRODS.
+func (c *IRODSFSClientDirect) InvalidateCacheForPath(path string) {
+	c.fs.InvalidateCacheForPath(path)
+}
+
 // MakeDir makes a new directory
 func (c *IRODSFSClientDirect) MakeDir(path string, recurse bool) error {
 	logger := c.logger.WithFields(log.Fields{
