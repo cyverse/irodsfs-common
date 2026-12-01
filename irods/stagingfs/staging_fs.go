@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -113,6 +114,10 @@ const MaxSyncFailCount = 3
 
 // StagingFS manages local file staging and metadata tracking
 type StagingFS struct {
+	// draining counts the Drain calls under way. While one is, a file whose
+	// upload completes is removed instead of kept as a read cache.
+	draining atomic.Int32
+
 	config           *StagingFSConfig
 	sm               *StagingStateManager
 	logger           *log.Entry
@@ -1101,7 +1106,14 @@ func localDirHasEntries(localPath string) (bool, error) {
 // keeping new ones from opening until it returns. Drain suits a session that is
 // still serving; SyncAll suits one that is not, such as a staging area being
 // closed.
+//
+// A drain empties a staging area that is going away, which nothing will read
+// from again. A file it uploads is removed rather than kept as a read cache, so
+// the disk is freed as the upload goes, with no Stat of each file in iRODS to
+// stamp the cache.
 func (sf *StagingFS) Drain() {
+	sf.draining.Add(1)
+	defer sf.draining.Add(-1)
 	sf.syncOldItems(0)
 }
 
@@ -1557,11 +1569,12 @@ func (sf *StagingFS) syncOldItem(meta *StagingMetadata, gracePeriod time.Duratio
 		return
 	}
 
-	// BulkUpload: delete local file immediately after sync (no caching).
+	// BulkUpload: delete local file immediately after sync (no caching), and
+	// so does an upload while the staging area drains.
 	// Guard: a concurrent StageForBulkUpload may have already written a new file to
 	// this staging path while syncOne was running. Only delete if no new metadata
 	// entry was registered in the meantime.
-	if meta.Action == ActionBulkUpload {
+	if meta.Action == ActionBulkUpload || (meta.Action == ActionUpload && sf.draining.Load() > 0) {
 		if sf.sm.Get(meta.Path) == nil {
 			localPath := sf.getLocalDataPath(meta.Path)
 			sf.removePathSize(meta.Path)
@@ -1908,6 +1921,20 @@ func (sf *StagingFS) GetCurrentDataSize() int64 {
 // The caller must hold sizeMutex.
 func (sf *StagingFS) usedSizeUnlocked() int64 {
 	return sf.currentSize + sf.externalSize
+}
+
+// GetPendingDataSize returns the bytes of staged data not yet in iRODS: the
+// local files of the queued uploads. GetCurrentDataSize counts every byte the
+// staging area holds, which also takes in the files kept as a read cache after
+// their upload, and packed directory data.
+func (sf *StagingFS) GetPendingDataSize() int64 {
+	var total int64
+	for path, meta := range sf.sm.GetAll() {
+		if meta.Action == ActionUpload || meta.Action == ActionBulkUpload {
+			total += sf.getFileSize(path)
+		}
+	}
+	return total
 }
 
 // GetMaxDataSize returns the configured max data size
@@ -2275,12 +2302,20 @@ func (sf *StagingFS) subtractDataSize(size int64) {
 func (sf *StagingFS) computeDataDirSize() int64 {
 	dataPath := filepath.Join(sf.config.LocalRootPath, "data")
 	var total int64
-	filepath.Walk(dataPath, func(_ string, info os.FileInfo, err error) error {
+	filepath.Walk(dataPath, func(localPath string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
 		if !info.IsDir() {
 			total += info.Size()
+			// Track the file under its logical path as well, so that its size
+			// is known without a stat, and the total and the per-path sizes
+			// agree from the start.
+			if rel, relErr := filepath.Rel(dataPath, localPath); relErr == nil {
+				sf.pathSizesMu.Lock()
+				sf.pathSizes[cleanPath("/"+filepath.ToSlash(rel))] = info.Size()
+				sf.pathSizesMu.Unlock()
+			}
 		}
 		return nil
 	})
