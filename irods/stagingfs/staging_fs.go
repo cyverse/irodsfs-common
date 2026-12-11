@@ -28,6 +28,10 @@ var ErrQuotaExceeded = errors.New("staging quota exceeded")
 // instances. StagingFS calls ReserveSpace after its local quota passes and
 // ReleaseSpace when bytes leave the local staging area. A nil GlobalQuota
 // disables the cross-instance check.
+//
+// A plain GlobalQuota only refuses a reservation that would cross its limit.
+// SharedQuota also frees space in the staging areas that share it, so use it
+// when synced data held by one session should give way to another's writes.
 type GlobalQuota interface {
 	ReserveSpace(size int64) error
 	ReleaseSpace(size int64)
@@ -98,6 +102,7 @@ type StagingFSConfig struct {
 	GracePeriod      time.Duration    // Items older than this are synced (default: 10s)
 	MaxDataSize      int64            // Max total disk usage for staged data (default: 10GB, 0 = use default)
 	MaxCacheFileSize int64            // Files larger than this are not kept as read cache after sync (default: 1GB, 0 = cache all)
+	CacheTTL         time.Duration    // How long a synced file is kept as read cache after its upload (0 = until evicted for space or closed)
 	OnSyncError      SyncErrorHandler // Called when background sync fails for an item (optional)
 	Logger           *log.Entry       // Logger for staging and sync activity (default: the standard logger)
 	GlobalQuota      GlobalQuota      // Shared quota across all StagingFS instances (optional, nil = no global limit)
@@ -148,6 +153,11 @@ type StagingFS struct {
 	syncErrorCond    *sync.Cond       // signals queued sync-error callbacks
 	syncErrorQueue   []syncErrorEvent // pending SyncErrorHandler invocations
 	syncErrorStopped bool             // no further callbacks are queued after Close
+
+	// reclaimGate lets Close wait out a SharedQuota reclaim running against
+	// this staging area, and closing stops a new one from starting.
+	reclaimGate sync.RWMutex
+	closing     bool
 }
 
 // NewStagingFS creates a new StagingFS with memory-only state manager
@@ -210,16 +220,15 @@ func NewStagingFS(config *StagingFSConfig) (*StagingFS, error) {
 	}
 
 	sf.currentSize = sf.computeDataDirSize()
-	if sf.globalQuota != nil && sf.currentSize > 0 {
-		if err := sf.globalQuota.ReserveSpace(sf.currentSize); err != nil {
-			return nil, errors.Wrap(err, "global staging quota exceeded at startup")
-		}
+	if err := sf.reserveStartupSize(); err != nil {
+		return nil, err
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
 	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
+	sf.joinSharedQuota()
 
 	return sf, nil
 }
@@ -295,16 +304,15 @@ func NewStagingFSWithPersistence(config *StagingFSConfig) (*StagingFS, error) {
 	}
 
 	sf.currentSize = sf.computeDataDirSize()
-	if sf.globalQuota != nil && sf.currentSize > 0 {
-		if err := sf.globalQuota.ReserveSpace(sf.currentSize); err != nil {
-			return nil, errors.Wrap(err, "global staging quota exceeded at startup")
-		}
+	if err := sf.reserveStartupSize(); err != nil {
+		return nil, err
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
 	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
+	sf.joinSharedQuota()
 
 	return sf, nil
 }
@@ -384,16 +392,15 @@ func NewStagingFSWithRepair(config *StagingFSConfig) (*StagingFS, int, error) {
 	}
 
 	sf.currentSize = sf.computeDataDirSize()
-	if sf.globalQuota != nil && sf.currentSize > 0 {
-		if err := sf.globalQuota.ReserveSpace(sf.currentSize); err != nil {
-			return nil, 0, errors.Wrap(err, "global staging quota exceeded at startup")
-		}
+	if err := sf.reserveStartupSize(); err != nil {
+		return nil, 0, err
 	}
 	sf.cleanOrphanFiles()
 	sf.registerDefaultHandler()
 	sf.configureSyncConnections()
 	sf.startSyncErrorNotifier()
 	sf.startBackgroundWorker()
+	sf.joinSharedQuota()
 
 	return sf, repaired, nil
 }
@@ -573,6 +580,7 @@ func (sf *StagingFS) OpenForWriteFor(path string, bulk bool, holder PathHolder) 
 	if err := sf.ensureQuota(0); err != nil {
 		return nil, err
 	}
+	sf.waitForLocalCopyRemovals()
 
 	localPath := sf.getLocalDataPath(path)
 
@@ -641,7 +649,9 @@ func (sf *StagingFS) OpenCachedForRead(path string) (file *os.File, metadata *St
 	defer sf.cacheMutex.Unlock()
 
 	cached, found := sf.cachedItems[path]
-	if !found {
+	if !found || sf.cacheExpired(cached, time.Now()) {
+		// An expired entry is left for the background worker to remove; until
+		// then a read goes to iRODS as if it were gone.
 		return nil, nil, false, nil
 	}
 
@@ -663,6 +673,7 @@ func (sf *StagingFS) TruncateFile(path string, size int64) error {
 	// upload the file halfway through this truncate.
 	sf.sm.AcquireWriteLease(path)
 	defer sf.sm.ReleaseWriteLease(path)
+	sf.waitForLocalCopyRemovals()
 
 	localPath := sf.getLocalDataPath(path)
 
@@ -724,6 +735,7 @@ func (sf *StagingFS) OpenForReadWriteFromFor(logicalPath string, sourcePath stri
 	if err := sf.ensureQuota(0); err != nil {
 		return nil, err
 	}
+	sf.waitForLocalCopyRemovals()
 
 	localPath := sf.getLocalDataPath(logicalPath)
 
@@ -801,6 +813,7 @@ func (sf *StagingFS) Rename(oldPath, newPath string) error {
 	defer sf.sm.ReleaseWriteLease(oldPath)
 	sf.sm.AcquireWriteLease(newPath)
 	defer sf.sm.ReleaseWriteLease(newPath)
+	sf.waitForLocalCopyRemovals()
 
 	oldLocalPath := sf.getLocalDataPath(oldPath)
 	newLocalPath := sf.getLocalDataPath(newPath)
@@ -892,6 +905,7 @@ func (sf *StagingFS) RenameDir(oldPath, newPath string) error {
 	defer sf.sm.ReleaseWriteLeaseSubtree(oldPath)
 	sf.sm.AcquireWriteLeaseSubtree(newPath)
 	defer sf.sm.ReleaseWriteLeaseSubtree(newPath)
+	sf.waitForLocalCopyRemovals()
 
 	oldLocalPath := sf.getLocalDataPath(oldPath)
 	newLocalPath := sf.getLocalDataPath(newPath)
@@ -1388,6 +1402,10 @@ func (sf *StagingFS) RegisterActionHandler(handler ActionHandler) {
 
 // Close syncs all pending data, stops the background worker, and closes the staging filesystem
 func (sf *StagingFS) Close() error {
+	// Leave the shared quota first and wait for a reclaim already evicting
+	// here, so none touches this staging area while it is synced and removed.
+	sf.leaveSharedQuota()
+
 	sf.stopOnce.Do(func() {
 		close(sf.stopCh)
 	})
@@ -1509,6 +1527,7 @@ func (sf *StagingFS) startBackgroundWorker() {
 				return
 			case <-ticker.C:
 				sf.syncOldItems(gracePeriod)
+				sf.evictExpiredCache(time.Now())
 			}
 		}
 	}()
@@ -1575,11 +1594,7 @@ func (sf *StagingFS) syncOldItem(meta *StagingMetadata, gracePeriod time.Duratio
 	// this staging path while syncOne was running. Only delete if no new metadata
 	// entry was registered in the meantime.
 	if meta.Action == ActionBulkUpload || (meta.Action == ActionUpload && sf.draining.Load() > 0) {
-		if sf.sm.Get(meta.Path) == nil {
-			localPath := sf.getLocalDataPath(meta.Path)
-			sf.removePathSize(meta.Path)
-			os.Remove(localPath)
-		}
+		sf.removeSyncedLocalCopy(meta.Path, false)
 	} else {
 		sf.transitionToCached(meta)
 	}
@@ -1616,8 +1631,7 @@ func (sf *StagingFS) transitionToCached(meta *StagingMetadata) {
 
 	// Large files are not worth caching locally — delete immediately after sync
 	if info.Size() > sf.maxCacheFileSize {
-		sf.removePathSize(meta.Path) // must be called before os.Remove for stat fallback
-		os.Remove(localPath)
+		sf.removeSyncedLocalCopy(meta.Path, false)
 		return
 	}
 
@@ -1626,8 +1640,7 @@ func (sf *StagingFS) transitionToCached(meta *StagingMetadata) {
 	// captured, prefer re-reading from iRODS over retaining unverifiable data.
 	statClient, ok := sf.client.(stagingStatClient)
 	if !ok {
-		sf.removePathSize(meta.Path)
-		_ = os.Remove(localPath)
+		sf.removeSyncedLocalCopy(meta.Path, false)
 		return
 	}
 	remoteEntry, err := statClient.Stat(meta.Path)
@@ -1635,8 +1648,7 @@ func (sf *StagingFS) transitionToCached(meta *StagingMetadata) {
 		if err != nil {
 			sf.logger.WithError(err).Warnf("failed to stat synced file %q for staging cache freshness", meta.Path)
 		}
-		sf.removePathSize(meta.Path)
-		_ = os.Remove(localPath)
+		sf.removeSyncedLocalCopy(meta.Path, false)
 		return
 	}
 
@@ -1649,6 +1661,7 @@ func (sf *StagingFS) transitionToCached(meta *StagingMetadata) {
 		LastModifiedAt:       meta.LastModifiedAt,
 		FileState:            StagingFileCached,
 		LastAccessedAt:       now,
+		CachedAt:             now,
 		RemoteSize:           remoteEntry.Size,
 		RemoteModifyTime:     remoteEntry.ModifyTime,
 		RemoteFreshnessKnown: true,
@@ -1665,6 +1678,40 @@ func (sf *StagingFS) transitionToCached(meta *StagingMetadata) {
 	if overflow > 0 {
 		sf.evictCachedOldest(overflow)
 	}
+}
+
+// cacheExpired reports whether cached has been kept longer than CacheTTL.
+func (sf *StagingFS) cacheExpired(cached *StagingMetadata, now time.Time) bool {
+	ttl := sf.config.CacheTTL
+	return ttl > 0 && !cached.CachedAt.IsZero() && now.Sub(cached.CachedAt) >= ttl
+}
+
+// evictExpiredCache removes the read-cache files kept longer than CacheTTL
+// since their upload, and returns the bytes freed. Like any eviction it keeps
+// a file a writer has opened again since, whose local copy holds changes iRODS
+// does not have yet.
+func (sf *StagingFS) evictExpiredCache(now time.Time) int64 {
+	if sf.config.CacheTTL <= 0 {
+		return 0
+	}
+
+	sf.cacheMutex.Lock()
+	expired := make([]string, 0)
+	for path, cached := range sf.cachedItems {
+		if sf.cacheExpired(cached, now) {
+			expired = append(expired, path)
+		}
+	}
+	sf.cacheMutex.Unlock()
+
+	var freed int64
+	for _, path := range expired {
+		freed += sf.removeSyncedLocalCopy(path, true)
+	}
+	if freed > 0 {
+		sf.logger.Debugf("freed %d bytes of staging read cache past its TTL", freed)
+	}
+	return freed
 }
 
 // GetCachedItems returns all files currently kept as read cache
@@ -1966,8 +2013,10 @@ func (sf *StagingFS) ensureQuota(size int64) error {
 // concurrent requests are not all told the same free space is theirs. It evicts
 // cached files (oldest by LastAccessedAt first) and then force-syncs pending
 // staging files (oldest by LastModifiedAt first) when the space is not already
-// free. The caller must pass the same size to releaseQuota once the bytes are
-// counted in currentSize, or once the request that needed them has failed.
+// free. When this staging area is within its own limit but a SharedQuota is
+// not, the shared quota frees space across every staging area sharing it. The
+// caller must pass the same size to releaseQuota once the bytes are counted in
+// currentSize, or once the request that needed them has failed.
 func (sf *StagingFS) reserveQuota(size int64) error {
 	// Reclaiming space can take several rounds: each attempt frees what it can
 	// and then re-checks under the lock, since other requests reserve too.
@@ -1983,6 +2032,13 @@ func (sf *StagingFS) reserveQuota(size int64) error {
 					sf.sizeMutex.Lock()
 					sf.reservedSize -= size
 					sf.sizeMutex.Unlock()
+
+					// The shared limit is crossed although this staging area
+					// is within its own. Let the shared quota free synced data
+					// across the staging areas, then try again.
+					if shared, ok := sf.globalQuota.(*SharedQuota); ok && attempt < 2 && shared.reclaim(size) {
+						continue
+					}
 					return errors.Mark(err, ErrQuotaExceeded)
 				}
 			}
@@ -2122,7 +2178,8 @@ func (sf *StagingFS) growPathSize(path string, newSize int64) {
 }
 
 // evictCachedOldest removes the oldest cached files (by LastAccessedAt) until needed bytes are freed.
-// Returns the number of bytes freed.
+// A cached file that a writer has opened again since its upload is skipped: its
+// local copy holds changes iRODS does not have yet. Returns the number of bytes freed.
 func (sf *StagingFS) evictCachedOldest(needed int64) int64 {
 	// Copy the access times out under the lock. Keeping the metadata pointers
 	// instead would race with OpenCachedForRead refreshing LastAccessedAt.
@@ -2147,21 +2204,7 @@ func (sf *StagingFS) evictCachedOldest(needed int64) int64 {
 			break
 		}
 
-		sf.cacheMutex.Lock()
-		_, exists := sf.cachedItems[item.path]
-		if exists {
-			delete(sf.cachedItems, item.path)
-		}
-		sf.cacheMutex.Unlock()
-
-		if !exists {
-			continue
-		}
-
-		localPath := sf.getLocalDataPath(item.path)
-		freed += sf.getFileSize(item.path)
-		sf.removePathSize(item.path)
-		os.Remove(localPath)
+		freed += sf.removeSyncedLocalCopy(item.path, true)
 	}
 	return freed
 }
@@ -2199,17 +2242,53 @@ func (sf *StagingFS) forceSyncOldest(needed int64) int64 {
 			continue
 		}
 
-		// Guard: a concurrent write may have re-opened or re-registered this path
-		if sf.hasOpenRef(item.path) || sf.sm.Get(item.path) != nil {
-			continue
-		}
-
-		localPath := sf.getLocalDataPath(item.path)
-		freed += sf.getFileSize(item.path)
-		sf.removePathSize(item.path)
-		os.Remove(localPath)
+		// The sync may have been skipped, or a write may have re-opened or
+		// re-registered the path since; the local copy then stays.
+		freed += sf.removeSyncedLocalCopy(item.path, false)
 	}
 	return freed
+}
+
+// removeSyncedLocalCopy deletes the local copy of path once iRODS holds its
+// data, and returns the bytes freed. It deletes nothing, and returns 0, while
+// the copy may hold data iRODS does not: an operation for path is still queued,
+// a write handle has it open, or a writer holds its lease to open it.
+//
+// cachedOnly limits it to a file kept as read cache, which eviction picked by
+// its cache entry and must not delete once that entry is gone.
+//
+// The check and the delete run under cacheMutex, which every writer also takes
+// once it holds its lease and before it looks at the local file (see
+// waitForLocalCopyRemovals). A writer therefore either finds the copy gone and
+// fetches the data again, or keeps it from being deleted.
+func (sf *StagingFS) removeSyncedLocalCopy(path string, cachedOnly bool) int64 {
+	sf.cacheMutex.Lock()
+	defer sf.cacheMutex.Unlock()
+
+	if cachedOnly {
+		if _, exists := sf.cachedItems[path]; !exists {
+			return 0
+		}
+	}
+	if sf.hasOpenRef(path) || sf.sm.HasWriteLease(path) || sf.sm.Get(path) != nil {
+		return 0
+	}
+
+	delete(sf.cachedItems, path)
+	size := sf.getFileSize(path)
+	sf.removePathSize(path) // must be called before os.Remove for stat fallback
+	os.Remove(sf.getLocalDataPath(path))
+	return size
+}
+
+// waitForLocalCopyRemovals returns once no removeSyncedLocalCopy is between
+// its check and its delete. A writer calls it after taking the lease on a path
+// and before it relies on the path's local file: from then on the lease keeps
+// the file from being removed underneath it.
+func (sf *StagingFS) waitForLocalCopyRemovals() {
+	sf.cacheMutex.Lock()
+	//nolint:staticcheck // an empty critical section is the point: it orders this writer after a removal
+	sf.cacheMutex.Unlock()
 }
 
 // setPathSize sets the tracked size for path and adjusts the global counter by the delta.

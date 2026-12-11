@@ -99,6 +99,7 @@ type StagingMetadata struct {
 	BackendMayExist      bool             // A completed descendant operation may have created this directory remotely
 	FileState            StagingFileState // Whether local file is dirty or cached
 	LastAccessedAt       time.Time        // Last time the cached file was accessed (for eviction)
+	CachedAt             time.Time        // When the synced file was kept as read cache (for CacheTTL)
 	RemoteSize           int64            // iRODS size recorded immediately after the upload that created a cached file
 	RemoteModifyTime     time.Time        // iRODS modification time recorded with RemoteSize
 	RemoteFreshnessKnown bool             // True only when RemoteSize and RemoteModifyTime were recorded after sync
@@ -427,6 +428,24 @@ func (sm *StagingStateManager) ReleaseWriteLeaseSubtree(root string) {
 		cond.Broadcast()
 	}
 	sm.notifyProgressUnlocked()
+}
+
+// HasWriteLease reports whether a local writer holds path, either directly or
+// through a leased subtree that contains it.
+func (sm *StagingStateManager) HasWriteLease(path string) bool {
+	path = cleanPath(path)
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	if sm.writeLeases[path] > 0 {
+		return true
+	}
+	for root := range sm.leasedRoots {
+		if pathInSubtree(path, root) {
+			return true
+		}
+	}
+	return false
 }
 
 // leasedPathUnlocked returns a write-leased path that must keep the operation

@@ -35,8 +35,9 @@ type IRODSFSClientBufferedConfig struct {
 
 	// Staging settings (leave StagingRootPath empty to disable staging/write support)
 	StagingRootPath    string                     // Local path for staging files
-	MaxStagingDataSize int64                      // Max disk usage for staged data (0 = use default 10GB)
+	MaxStagingDataSize int64                      // Max disk usage for this client's staged data (0 = use default 10GB)
 	MaxCacheFileSize   int64                      // Max size of a single file kept as read cache after sync (0 = use default 1GB)
+	StagingCacheTTL    time.Duration              // How long a synced file is kept as read cache after its upload (0 = until evicted for space or closed)
 	SyncInterval       time.Duration              // Background sync interval (default: 5s)
 	GracePeriod        time.Duration              // Grace period before sync (default: 10s)
 	UsePersistence     bool                       // Use BadgerDB for crash recovery
@@ -45,7 +46,9 @@ type IRODSFSClientBufferedConfig struct {
 
 	// GlobalQuota enforces a shared staging disk limit across all buffered
 	// clients. When set, every StagingFS instance checks this quota in addition
-	// to its own per-session limit. Nil disables the cross-session check.
+	// to its own per-session limit. A *stagingfs.SharedQuota also frees synced
+	// data across the clients, largest first, when the shared limit is reached.
+	// Nil disables the cross-session check.
 	GlobalQuota stagingfs.GlobalQuota
 
 	// ForceRepair repairs a corrupted staging DAG instead of failing during
@@ -131,6 +134,7 @@ func NewIRODSFSClientBuffered(fs *irodsclient_fs.FileSystem, cache *cache.Memory
 			Client:           directClient,
 			MaxDataSize:      config.MaxStagingDataSize,
 			MaxCacheFileSize: config.MaxCacheFileSize,
+			CacheTTL:         config.StagingCacheTTL,
 			SyncInterval:     config.SyncInterval,
 			GracePeriod:      config.GracePeriod,
 			OnSyncError:      config.OnSyncError,

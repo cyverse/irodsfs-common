@@ -367,6 +367,9 @@ func TestTransitionToCachedStoresRemoteFreshness(t *testing.T) {
 	if !cached.RemoteFreshnessKnown || cached.RemoteSize != backend.entry.Size || !cached.RemoteModifyTime.Equal(remoteModified) {
 		t.Fatalf("Cached freshness stamp = %+v, want size=%d modify=%v", cached, backend.entry.Size, remoteModified)
 	}
+	if cached.CachedAt.IsZero() {
+		t.Fatal("Cached entry has no CachedAt, so its TTL could never expire")
+	}
 }
 
 // MockStagingClient implements StagingClient for testing
